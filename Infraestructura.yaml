@@ -1,0 +1,97 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Laboratorio: Infraestructura en Alta Disponibilidad con 10 instancias NGINX usando t3.micro.'
+Parameters:
+  KeyName:
+    Description: 'Nombre de tu KeyPair SSH previamente creado.'
+    Type: 'AWS::EC2::KeyPair::KeyName'
+  VpcId:
+    Description: 'ID de tu VPC por defecto (ej. vpc-1a2b3c4d).'
+    Type: 'AWS::EC2::VPC::Id'
+  Subnets:
+    Description: 'Selecciona al menos dos subredes publicas de tu VPC para alta disponibilidad.'
+    Type: 'List<AWS::EC2::Subnet::Id>'
+Resources:
+  ALBSecurityGroup:
+    Type: 'AWS::EC2::SecurityGroup'
+    Properties:
+      GroupDescription: 'Permitir trafico HTTP entrante al balanceador'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  WebServerSecurityGroup:
+    Type: 'AWS::EC2::SecurityGroup'
+    Properties:
+      GroupDescription: 'Permitir HTTP desde el ALB y SSH global'
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+
+  ApplicationLoadBalancer:
+    Type: 'AWS::ElasticLoadBalancingV2::LoadBalancer'
+    Properties:
+      Subnets: !Ref Subnets
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+
+  ALBTargetGroup:
+    Type: 'AWS::ElasticLoadBalancingV2::TargetGroup'
+    Properties:
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VpcId
+
+  ALBListener:
+    Type: 'AWS::ElasticLoadBalancingV2::Listener'
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ALBTargetGroup
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+  WebServerLaunchTemplate:
+    Type: 'AWS::EC2::LaunchTemplate'
+    Properties:
+      LaunchTemplateData:
+        InstanceType: t3.micro
+        KeyName: !Ref KeyName
+        ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-x86_64}}'
+        SecurityGroupIds:
+          - !Ref WebServerSecurityGroup
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            dnf update -y
+            dnf install -y nginx
+            systemctl start nginx
+            systemctl enable nginx
+            echo "<h1>Hola desde la instancia NGINX generada por CloudFormation</h1>" > /usr/share/nginx/html/index.html
+
+  WebServerASG:
+    Type: 'AWS::AutoScaling::AutoScalingGroup'
+    Properties:
+      VPCZoneIdentifier: !Ref Subnets
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebServerLaunchTemplate
+        Version: !GetAtt WebServerLaunchTemplate.LatestVersionNumber
+      MinSize: '10'
+      MaxSize: '10'
+      DesiredCapacity: '10'
+      TargetGroupARNs:
+        - !Ref ALBTargetGroup
+Outputs:
+  LoadBalancerDNS:
+    Description: 'URL del sitio web en el Balanceador de Carga'
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
